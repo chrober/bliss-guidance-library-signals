@@ -587,36 +587,22 @@ impl LibrarySignalsState {
                     .execute("ATTACH DATABASE ?1 AS catalogue", [&uri])
                     .map_err(|error| format!("cannot attach read-only catalogue: {error}"))?;
                 if identity == ArtistIdentity::ExactBlissCredit {
-                    let identity_artifact =
-                        required_artifact(artifacts, "lyrion-track-identities-v1")?;
-                    verify_artifact_file(identity_artifact)?;
-                    for (kind, alias) in [
-                        ("lyrion-track-identities-sqlite-v1", "identities"),
-                        ("bliss-analysis-sqlite-v1", "bliss"),
-                    ] {
-                        let resource = required_read_only_resource(resources, kind)?;
-                        if alias == "identities"
-                            && fs::canonicalize(&resource.path).ok()
-                                != fs::canonicalize(&identity_artifact.path).ok()
-                        {
-                            return Err(
-                                "identity snapshot resource does not match its verified artifact"
-                                    .to_owned(),
-                            );
-                        }
-                        let uri = read_only_sqlite_uri(&resource.path)?;
-                        connection
-                            .execute(&format!("ATTACH DATABASE ?1 AS {alias}"), [&uri])
-                            .map_err(|error| format!("cannot attach read-only {kind}: {error}"))?;
-                    }
-                    let indexes: Vec<_> = artifacts
-                        .iter()
-                        .filter(|a| a.kind == "exact-credit-index-v1")
-                        .collect();
-                    if !indexes.is_empty() {
+                    if let Some(binding) = options.get("exact_credit_index_source_hashes_v1") {
+                        let parse_hash = |key: &str| -> Result<String, String> {
+                            let value = binding
+                                .get(key)
+                                .and_then(Value::as_str)
+                                .ok_or("missing index source hash")?;
+                            if value.len() != 64
+                                || !value
+                                    .bytes()
+                                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                            {
+                                return Err("invalid index source hash".into());
+                            }
+                            Ok(value.to_owned())
+                        };
                         let index_artifact = required_artifact(artifacts, "exact-credit-index-v1")?;
-                        let bliss_artifact =
-                            required_artifact(artifacts, "bliss-analysis-snapshot-v1")?;
                         let catalogue_artifact =
                             required_artifact(artifacts, "lms-catalogue-snapshot-v1")?;
                         if fs::canonicalize(&catalogue.path).ok()
@@ -624,30 +610,13 @@ impl LibrarySignalsState {
                         {
                             return Err(
                                 "Lyrion catalogue resource does not match its verified artifact"
-                                    .to_owned(),
+                                    .into(),
                             );
                         }
-                        for artifact in [
-                            identity_artifact,
-                            bliss_artifact,
-                            index_artifact,
-                            catalogue_artifact,
-                        ] {
+                        for artifact in [catalogue_artifact, index_artifact] {
                             reject_sqlite_sidecars(artifact)?;
+                            verify_artifact_file(artifact)?;
                         }
-                        let bliss_resource =
-                            required_read_only_resource(resources, "bliss-analysis-sqlite-v1")?;
-                        if fs::canonicalize(&bliss_resource.path).ok()
-                            != fs::canonicalize(&bliss_artifact.path).ok()
-                        {
-                            return Err(
-                                "Bliss snapshot resource does not match its verified artifact"
-                                    .to_owned(),
-                            );
-                        }
-                        verify_artifact_file(bliss_artifact)?;
-                        verify_artifact_file(catalogue_artifact)?;
-                        verify_artifact_file(index_artifact)?;
                         let index = Connection::open_with_flags(
                             &index_artifact.path,
                             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -656,11 +625,90 @@ impl LibrarySignalsState {
                         exact_credit_index = Some((
                             index,
                             ExactCreditIndexIdentity {
-                                identity_snapshot: identity_artifact.sha256.clone(),
-                                bliss_generation: bliss_artifact.sha256.clone(),
+                                identity_snapshot: parse_hash("identities")?,
+                                bliss_generation: parse_hash("bliss")?,
                                 catalogue_generation: catalogue_artifact.sha256.clone(),
                             },
                         ));
+                    } else {
+                        let identity_artifact =
+                            required_artifact(artifacts, "lyrion-track-identities-v1")?;
+                        verify_artifact_file(identity_artifact)?;
+                        for (kind, alias) in [
+                            ("lyrion-track-identities-sqlite-v1", "identities"),
+                            ("bliss-analysis-sqlite-v1", "bliss"),
+                        ] {
+                            let resource = required_read_only_resource(resources, kind)?;
+                            if alias == "identities"
+                                && fs::canonicalize(&resource.path).ok()
+                                    != fs::canonicalize(&identity_artifact.path).ok()
+                            {
+                                return Err(
+                                "identity snapshot resource does not match its verified artifact"
+                                    .to_owned(),
+                            );
+                            }
+                            let uri = read_only_sqlite_uri(&resource.path)?;
+                            connection
+                                .execute(&format!("ATTACH DATABASE ?1 AS {alias}"), [&uri])
+                                .map_err(|error| {
+                                    format!("cannot attach read-only {kind}: {error}")
+                                })?;
+                        }
+                        let indexes: Vec<_> = artifacts
+                            .iter()
+                            .filter(|a| a.kind == "exact-credit-index-v1")
+                            .collect();
+                        if !indexes.is_empty() {
+                            let index_artifact =
+                                required_artifact(artifacts, "exact-credit-index-v1")?;
+                            let bliss_artifact =
+                                required_artifact(artifacts, "bliss-analysis-snapshot-v1")?;
+                            let catalogue_artifact =
+                                required_artifact(artifacts, "lms-catalogue-snapshot-v1")?;
+                            if fs::canonicalize(&catalogue.path).ok()
+                                != fs::canonicalize(&catalogue_artifact.path).ok()
+                            {
+                                return Err(
+                                "Lyrion catalogue resource does not match its verified artifact"
+                                    .to_owned(),
+                            );
+                            }
+                            for artifact in [
+                                identity_artifact,
+                                bliss_artifact,
+                                index_artifact,
+                                catalogue_artifact,
+                            ] {
+                                reject_sqlite_sidecars(artifact)?;
+                            }
+                            let bliss_resource =
+                                required_read_only_resource(resources, "bliss-analysis-sqlite-v1")?;
+                            if fs::canonicalize(&bliss_resource.path).ok()
+                                != fs::canonicalize(&bliss_artifact.path).ok()
+                            {
+                                return Err(
+                                    "Bliss snapshot resource does not match its verified artifact"
+                                        .to_owned(),
+                                );
+                            }
+                            verify_artifact_file(bliss_artifact)?;
+                            verify_artifact_file(catalogue_artifact)?;
+                            verify_artifact_file(index_artifact)?;
+                            let index = Connection::open_with_flags(
+                                &index_artifact.path,
+                                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                            )
+                            .map_err(|error| format!("cannot open exact-credit index: {error}"))?;
+                            exact_credit_index = Some((
+                                index,
+                                ExactCreditIndexIdentity {
+                                    identity_snapshot: identity_artifact.sha256.clone(),
+                                    bliss_generation: bliss_artifact.sha256.clone(),
+                                    catalogue_generation: catalogue_artifact.sha256.clone(),
+                                },
+                            ));
+                        }
                     }
                 }
                 Some(identity)
@@ -1978,6 +2026,39 @@ mod tests {
                 .unwrap()
                 .playcount_sum,
             7
+        );
+        provider.reset();
+        let compact_options = serde_json::json!({"aggregate_identity_mode":"exact_bliss_credit", "exact_credit_index_source_hashes_v1": {
+            "identities": snapshot_artifact.sha256, "bliss": bliss_artifact.sha256
+        }});
+        provider
+            .prepare_with_options(
+                &compact_options,
+                &[
+                    candidate_artifact.clone(),
+                    catalogue_artifact.clone(),
+                    index_artifact.clone(),
+                ],
+                &[resources[0].clone(), resources[1].clone()],
+            )
+            .expect("indexed scoring must not require unused source databases");
+        assert_eq!(provider.aggregate_scope, Some("indexed_candidate_groups"));
+        let mut invalid_options = compact_options.clone();
+        invalid_options["exact_credit_index_source_hashes_v1"]["bliss"] =
+            serde_json::json!("0".repeat(64));
+        assert!(
+            provider
+                .prepare_with_options(
+                    &invalid_options,
+                    &[
+                        candidate_artifact.clone(),
+                        catalogue_artifact.clone(),
+                        index_artifact.clone()
+                    ],
+                    &[resources[0].clone(), resources[1].clone()]
+                )
+                .is_err(),
+            "index must reject a different Bliss source binding"
         );
         provider.reset();
         let mut index_wal = index_path.as_os_str().to_os_string();

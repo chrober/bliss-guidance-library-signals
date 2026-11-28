@@ -113,6 +113,47 @@ fn snapshot_sqlite_command(source: &str, output: &str) -> Result<Value, String> 
     Ok(serde_json::json!({"schema_version":1,"sha256":format!("{:x}", digest.finalize())}))
 }
 
+fn compact_snapshot_command(kind: &str, source: &str, output: &str) -> Result<Value, String> {
+    let sql = match kind {
+        "identities" => "CREATE TABLE track_identity AS SELECT database_file,lms_track_id,lms_urlmd5 FROM source.track_identity; CREATE INDEX identity_file ON track_identity(database_file); CREATE INDEX identity_track ON track_identity(lms_track_id);",
+        "bliss" => "CREATE TABLE TracksV2 AS SELECT File,Artist FROM source.TracksV2; CREATE INDEX bliss_file ON TracksV2(File);",
+        "catalogue" => "CREATE TABLE tracks AS SELECT id,urlmd5,album,primary_artist FROM source.tracks; CREATE INDEX tracks_id ON tracks(id); CREATE INDEX tracks_url ON tracks(urlmd5); CREATE INDEX tracks_album ON tracks(album); CREATE TABLE contributor_track AS SELECT track,contributor,role FROM source.contributor_track; CREATE INDEX contributor_track_track ON contributor_track(track); CREATE INDEX contributor_track_contributor ON contributor_track(contributor); CREATE TABLE contributors AS SELECT id,musicbrainz_id FROM source.contributors; CREATE INDEX contributors_id ON contributors(id);",
+        _ => return Err("unsupported compact snapshot kind".into()),
+    };
+    let output = std::path::Path::new(output);
+    if output.try_exists().map_err(|e| e.to_string())? {
+        return Err("snapshot output already exists".into());
+    }
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_nanos();
+    let directory_path = parent.join(format!(".snapshot-{}-{nonce}", std::process::id()));
+    fs::create_dir(&directory_path)
+        .map_err(|e| format!("cannot create snapshot directory: {e}"))?;
+    let directory = SnapshotDirectory(directory_path);
+    let temporary = directory.0.join("snapshot.sqlite");
+    let db = Connection::open(&temporary).map_err(|e| e.to_string())?;
+    let uri = read_only_sqlite_uri(source)?;
+    db.execute("ATTACH DATABASE ?1 AS source", [&uri])
+        .map_err(|e| format!("cannot open snapshot source: {e}"))?;
+    db.execute_batch("BEGIN;").map_err(|e| e.to_string())?;
+    db.execute_batch(sql)
+        .map_err(|e| format!("cannot capture compact SQLite snapshot: {e}"))?;
+    db.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+    db.close().map_err(|(_, e)| e.to_string())?;
+    let mut file = fs::File::open(&temporary).map_err(|e| e.to_string())?;
+    let mut digest = Sha256::new();
+    io::copy(&mut file, &mut digest).map_err(|e| e.to_string())?;
+    drop(file);
+    fs::hard_link(&temporary, output).map_err(|e| format!("cannot publish snapshot: {e}"))?;
+    Ok(serde_json::json!({"schema_version":1,"sha256":format!("{:x}", digest.finalize())}))
+}
+
 struct TemporaryIndex(std::path::PathBuf);
 impl Drop for TemporaryIndex {
     fn drop(&mut self) {
@@ -1567,6 +1608,16 @@ fn main() {
             }
             return;
         }
+        [command, kind, source, output] if command == "snapshot-exact-credit-source" => {
+            match compact_snapshot_command(kind, source, output) {
+                Ok(report) => println!("{report}"),
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         [command, identities, identity_sha, bliss, bliss_sha, catalogue, catalogue_sha, output]
             if command == "build-exact-credit-index" =>
         {
@@ -1639,6 +1690,33 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn compact_bliss_snapshot_keeps_only_index_inputs() {
+        let source = fixture_path("sqlite");
+        let output = fixture_path("sqlite");
+        let db = Connection::open(&source).unwrap();
+        db.execute_batch("CREATE TABLE TracksV2(File TEXT,Artist TEXT,Unused BLOB); INSERT INTO TracksV2 VALUES ('song','artist',zeroblob(1000000));").unwrap();
+        drop(db);
+        let report =
+            compact_snapshot_command("bliss", source.to_str().unwrap(), output.to_str().unwrap())
+                .unwrap();
+        assert_eq!(report["sha256"], sha256(&output));
+        let snapshot = Connection::open(&output).unwrap();
+        assert_eq!(
+            snapshot
+                .query_row("SELECT Artist FROM TracksV2 WHERE File='song'", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap(),
+            "artist"
+        );
+        assert!(snapshot.prepare("SELECT Unused FROM TracksV2").is_err());
+        assert!(fs::metadata(&output).unwrap().len() < fs::metadata(&source).unwrap().len());
+        drop(snapshot);
+        fs::remove_file(source).unwrap();
+        fs::remove_file(output).unwrap();
+    }
 
     #[test]
     #[ignore = "synthetic 65k-track indexed provider benchmark"]

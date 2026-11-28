@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use bliss_guidance_library_signals::{
-    accumulate_selected_attached_catalogue, candidate_groups_attached, ArtistIdentity,
-    HistoryAccumulator, HistoryTotal, ListeningSource,
+    accumulate_indexed_attached_catalogue, accumulate_selected_attached_catalogue,
+    candidate_groups_attached, ArtistIdentity, ExactCreditIndexIdentity, HistoryAccumulator,
+    HistoryTotal, ListeningSource,
 };
 use bliss_playlist_guidance_spi::policy::{saturating_time_signal, HostPolicyKind};
 use bliss_playlist_guidance_spi::{
@@ -67,7 +68,159 @@ fn version_metadata_json() -> String {
 }
 
 fn usage() -> &'static str {
-    "Usage:\n  bliss-guidance-library-signals version [--json]\n  bliss-guidance-library-signals"
+    "Usage:\n  bliss-guidance-library-signals version [--json]\n  bliss-guidance-library-signals snapshot-sqlite SOURCE OUTPUT\n  bliss-guidance-library-signals build-exact-credit-index IDENTITIES SHA256 BLISS SHA256 CATALOGUE SHA256 OUTPUT\n  bliss-guidance-library-signals"
+}
+
+struct SnapshotDirectory(std::path::PathBuf);
+impl Drop for SnapshotDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.0.join("snapshot.sqlite"));
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+fn snapshot_sqlite_command(source: &str, output: &str) -> Result<Value, String> {
+    let output = std::path::Path::new(output);
+    if output.try_exists().map_err(|e| e.to_string())? {
+        return Err("snapshot output already exists".into());
+    }
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_nanos();
+    let directory_path = parent.join(format!(".snapshot-{}-{nonce}", std::process::id()));
+    fs::create_dir(&directory_path)
+        .map_err(|e| format!("cannot create snapshot directory: {e}"))?;
+    let directory = SnapshotDirectory(directory_path);
+    let temporary = directory.0.join("snapshot.sqlite");
+    let db = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("cannot open snapshot source: {e}"))?;
+    db.execute(
+        "VACUUM INTO ?1",
+        [temporary.to_str().ok_or("invalid snapshot path")?],
+    )
+    .map_err(|e| format!("cannot capture SQLite snapshot: {e}"))?;
+    drop(db);
+    let mut file = fs::File::open(&temporary).map_err(|e| e.to_string())?;
+    let mut digest = Sha256::new();
+    io::copy(&mut file, &mut digest).map_err(|e| e.to_string())?;
+    drop(file);
+    fs::hard_link(&temporary, output).map_err(|e| format!("cannot publish snapshot: {e}"))?;
+    Ok(serde_json::json!({"schema_version":1,"sha256":format!("{:x}", digest.finalize())}))
+}
+
+struct TemporaryIndex(std::path::PathBuf);
+impl Drop for TemporaryIndex {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn build_index_command(
+    identities: &str,
+    identity_sha: &str,
+    bliss: &str,
+    bliss_sha: &str,
+    catalogue: &str,
+    catalogue_sha: &str,
+    output: &str,
+) -> Result<Value, String> {
+    let output = std::path::Path::new(output);
+    match output.try_exists() {
+        Ok(true) => return Err("index output already exists".to_owned()),
+        Ok(false) => (),
+        Err(error) => return Err(format!("cannot inspect index output: {error}")),
+    }
+    let identity_artifact = ArtifactDescriptor {
+        kind: "lyrion-track-identities-v1".into(),
+        path: identities.into(),
+        sha256: identity_sha.into(),
+    };
+    let bliss_artifact = ArtifactDescriptor {
+        kind: "bliss-analysis-snapshot-v1".into(),
+        path: bliss.into(),
+        sha256: bliss_sha.into(),
+    };
+    let catalogue_artifact = ArtifactDescriptor {
+        kind: "lms-catalogue-snapshot-v1".into(),
+        path: catalogue.into(),
+        sha256: catalogue_sha.into(),
+    };
+    for artifact in [&identity_artifact, &bliss_artifact, &catalogue_artifact] {
+        reject_sqlite_sidecars(artifact)?;
+        verify_artifact_file(artifact)?;
+    }
+    let name = output
+        .file_name()
+        .ok_or("index output must be a file path")?;
+    let mut temp_name = name.to_os_string();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_nanos();
+    temp_name.push(format!(".{}.{}.tmp", std::process::id(), nonce));
+    let temporary_path = output.with_file_name(temp_name);
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary_path)
+        .map_err(|e| format!("cannot create temporary index: {e}"))?;
+    let temporary = TemporaryIndex(temporary_path);
+    let result = (|| -> Result<Value, String> {
+        let source = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        for (artifact, alias) in [
+            (&identity_artifact, "identities"),
+            (&bliss_artifact, "bliss"),
+            (&catalogue_artifact, "catalogue"),
+        ] {
+            let uri = read_only_sqlite_uri(&artifact.path)?;
+            source
+                .execute(&format!("ATTACH DATABASE ?1 AS {alias}"), [&uri])
+                .map_err(|e| e.to_string())?;
+        }
+        source
+            .execute_batch("PRAGMA query_only = ON; BEGIN;")
+            .map_err(|e| e.to_string())?;
+        let mismatched: bool = source.query_row(
+            "SELECT EXISTS(SELECT 1 FROM identities.track_identity i LEFT JOIN catalogue.tracks t ON t.id=i.lms_track_id WHERE i.lms_urlmd5 IS NULL OR t.id IS NULL OR i.lms_urlmd5 IS NOT t.urlmd5)",
+            [], |row| row.get(0),
+        ).map_err(|e| format!("cannot validate identity snapshot against Lyrion catalogue: {e}"))?;
+        if mismatched {
+            return Err("identity snapshot does not match the Lyrion catalogue".to_owned());
+        }
+        let mut destination = Connection::open(&temporary.0).map_err(|e| e.to_string())?;
+        let binding = ExactCreditIndexIdentity {
+            identity_snapshot: identity_sha.into(),
+            bliss_generation: bliss_sha.into(),
+            catalogue_generation: catalogue_sha.into(),
+        };
+        bliss_guidance_library_signals::build_bound_exact_credit_index(
+            &source,
+            &mut destination,
+            &binding,
+        )
+        .map_err(|e| format!("cannot build exact-credit index: {e}"))?;
+        destination
+            .close()
+            .map_err(|(_, e)| format!("cannot close index: {e}"))?;
+        for artifact in [&identity_artifact, &bliss_artifact, &catalogue_artifact] {
+            reject_sqlite_sidecars(artifact)?;
+            verify_artifact_file(artifact)?;
+        }
+        let mut file = fs::File::open(&temporary.0).map_err(|e| e.to_string())?;
+        let mut digest = Sha256::new();
+        io::copy(&mut file, &mut digest).map_err(|e| e.to_string())?;
+        drop(file);
+        let sha256 = format!("{:x}", digest.finalize());
+        fs::hard_link(&temporary.0, output)
+            .map_err(|e| format!("cannot publish index without replacing an existing file: {e}"))?;
+        Ok(serde_json::json!({"schema_version":1,"sha256":sha256}))
+    })();
+    result
 }
 
 #[derive(Debug, Deserialize)]
@@ -372,6 +525,7 @@ impl LibrarySignalsState {
         connection
             .busy_timeout(Duration::from_secs(2))
             .map_err(|error| format!("cannot set SQLite busy timeout: {error}"))?;
+        let mut exact_credit_index = None;
         let aggregate_identity = match options.get("aggregate_identity_mode") {
             None => None,
             Some(value) => {
@@ -414,6 +568,59 @@ impl LibrarySignalsState {
                             .execute(&format!("ATTACH DATABASE ?1 AS {alias}"), [&uri])
                             .map_err(|error| format!("cannot attach read-only {kind}: {error}"))?;
                     }
+                    let indexes: Vec<_> = artifacts
+                        .iter()
+                        .filter(|a| a.kind == "exact-credit-index-v1")
+                        .collect();
+                    if !indexes.is_empty() {
+                        let index_artifact = required_artifact(artifacts, "exact-credit-index-v1")?;
+                        let bliss_artifact =
+                            required_artifact(artifacts, "bliss-analysis-snapshot-v1")?;
+                        let catalogue_artifact =
+                            required_artifact(artifacts, "lms-catalogue-snapshot-v1")?;
+                        if fs::canonicalize(&catalogue.path).ok()
+                            != fs::canonicalize(&catalogue_artifact.path).ok()
+                        {
+                            return Err(
+                                "Lyrion catalogue resource does not match its verified artifact"
+                                    .to_owned(),
+                            );
+                        }
+                        for artifact in [
+                            identity_artifact,
+                            bliss_artifact,
+                            index_artifact,
+                            catalogue_artifact,
+                        ] {
+                            reject_sqlite_sidecars(artifact)?;
+                        }
+                        let bliss_resource =
+                            required_read_only_resource(resources, "bliss-analysis-sqlite-v1")?;
+                        if fs::canonicalize(&bliss_resource.path).ok()
+                            != fs::canonicalize(&bliss_artifact.path).ok()
+                        {
+                            return Err(
+                                "Bliss snapshot resource does not match its verified artifact"
+                                    .to_owned(),
+                            );
+                        }
+                        verify_artifact_file(bliss_artifact)?;
+                        verify_artifact_file(catalogue_artifact)?;
+                        verify_artifact_file(index_artifact)?;
+                        let index = Connection::open_with_flags(
+                            &index_artifact.path,
+                            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                        )
+                        .map_err(|error| format!("cannot open exact-credit index: {error}"))?;
+                        exact_credit_index = Some((
+                            index,
+                            ExactCreditIndexIdentity {
+                                identity_snapshot: identity_artifact.sha256.clone(),
+                                bliss_generation: bliss_artifact.sha256.clone(),
+                                catalogue_generation: catalogue_artifact.sha256.clone(),
+                            },
+                        ));
+                    }
                 }
                 Some(identity)
             }
@@ -439,10 +646,33 @@ impl LibrarySignalsState {
                     .iter()
                     .filter_map(|candidate| candidate.lms_urlmd5.clone())
                     .collect();
-                let totals =
-                    accumulate_selected_attached_catalogue(&connection, source, identity, &urls)
-                        .map_err(|error| format!("cannot aggregate listening history: {error}"))?;
-                Some((totals, "candidate_groups"))
+                let (totals, scope) = if let Some((index, expected)) = &exact_credit_index {
+                    (
+                        accumulate_indexed_attached_catalogue(
+                            &connection,
+                            index,
+                            expected,
+                            source,
+                            &urls,
+                        ),
+                        "indexed_candidate_groups",
+                    )
+                } else {
+                    (
+                        accumulate_selected_attached_catalogue(
+                            &connection,
+                            source,
+                            identity,
+                            &urls,
+                        ),
+                        "candidate_groups",
+                    )
+                };
+                Some((
+                    totals
+                        .map_err(|error| format!("cannot aggregate listening history: {error}"))?,
+                    scope,
+                ))
             }
         };
 
@@ -1058,6 +1288,29 @@ fn verified_artifact_bytes(artifact: &ArtifactDescriptor) -> Result<Vec<u8>, Str
     Ok(bytes)
 }
 
+fn reject_sqlite_sidecars(artifact: &ArtifactDescriptor) -> Result<(), String> {
+    for suffix in ["-wal", "-journal"] {
+        let mut path = std::ffi::OsString::from(&artifact.path);
+        path.push(suffix);
+        match fs::metadata(&path) {
+            Ok(_) => {
+                return Err(format!(
+                    "{} artifact has an unverified SQLite sidecar",
+                    artifact.kind
+                ))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => {
+                return Err(format!(
+                    "cannot inspect {} artifact sidecar: {error}",
+                    artifact.kind
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
 fn verify_artifact_file(artifact: &ArtifactDescriptor) -> Result<(), String> {
     let mut file = fs::File::open(&artifact.path)
         .map_err(|error| format!("cannot read {} artifact: {error}", artifact.kind))?;
@@ -1304,6 +1557,36 @@ fn main() {
             println!("{}", version_metadata_json());
             return;
         }
+        [command, source, output] if command == "snapshot-sqlite" => {
+            match snapshot_sqlite_command(source, output) {
+                Ok(report) => println!("{report}"),
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        [command, identities, identity_sha, bliss, bliss_sha, catalogue, catalogue_sha, output]
+            if command == "build-exact-credit-index" =>
+        {
+            match build_index_command(
+                identities,
+                identity_sha,
+                bliss,
+                bliss_sha,
+                catalogue,
+                catalogue_sha,
+                output,
+            ) {
+                Ok(report) => println!("{report}"),
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         _ => {
             eprintln!("{}", usage());
             std::process::exit(2);
@@ -1356,6 +1639,345 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    #[ignore = "synthetic 65k-track indexed provider benchmark"]
+    fn benchmark_complete_indexed_provider_session() {
+        let persist = fixture_path("sqlite");
+        let catalogue = fixture_path("sqlite");
+        let identities = fixture_path("sqlite");
+        let bliss = fixture_path("sqlite");
+        let index_path = fixture_path("sqlite");
+        let db = Connection::open(&catalogue).unwrap();
+        db.execute_batch("CREATE TABLE tracks(id INTEGER PRIMARY KEY,urlmd5 TEXT,album INTEGER,primary_artist INTEGER); CREATE INDEX tracks_url ON tracks(urlmd5); CREATE INDEX tracks_album ON tracks(album); WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<65000) INSERT INTO tracks SELECT x,printf('url-%06d',x),x/12,x/100 FROM n;").unwrap();
+        db.execute(
+            "ATTACH DATABASE ?1 AS identities",
+            [identities.to_str().unwrap()],
+        )
+        .unwrap();
+        db.execute("ATTACH DATABASE ?1 AS bliss", [bliss.to_str().unwrap()])
+            .unwrap();
+        db.execute("ATTACH DATABASE ?1 AS history", [persist.to_str().unwrap()])
+            .unwrap();
+        db.execute_batch("CREATE TABLE identities.track_identity(database_file TEXT PRIMARY KEY,lms_track_id INTEGER,lms_urlmd5 TEXT); INSERT INTO identities.track_identity SELECT urlmd5,id,urlmd5 FROM tracks; CREATE TABLE bliss.TracksV2(File TEXT PRIMARY KEY,Artist TEXT); INSERT INTO bliss.TracksV2 SELECT urlmd5,printf('Artist %d',primary_artist) FROM tracks; CREATE TABLE history.tracks_persistent(urlmd5 TEXT PRIMARY KEY,playCount INTEGER,lastPlayed INTEGER,added INTEGER); INSERT INTO history.tracks_persistent SELECT urlmd5,id%30,id*100,id*50 FROM tracks;").unwrap();
+        drop(db);
+        let identity_hash = sha256(&identities);
+        let bliss_hash = sha256(&bliss);
+        let catalogue_hash = sha256(&catalogue);
+        build_index_command(
+            identities.to_str().unwrap(),
+            &identity_hash,
+            bliss.to_str().unwrap(),
+            &bliss_hash,
+            catalogue.to_str().unwrap(),
+            &catalogue_hash,
+            index_path.to_str().unwrap(),
+        )
+        .unwrap();
+        let candidate_urls: Vec<String> =
+            (1..=20).map(|i| format!("url-{:06}", i * 3000)).collect();
+        let candidate_pairs: Vec<(&str, &str)> = candidate_urls
+            .iter()
+            .map(|url| (url.as_str(), url.as_str()))
+            .collect();
+        let (_, candidate_artifact) = identity_artifact(&candidate_pairs);
+        let artifact = |kind: &str, path: &Path| ArtifactDescriptor {
+            kind: kind.into(),
+            path: path.display().to_string(),
+            sha256: sha256(path),
+        };
+        let artifacts = vec![
+            candidate_artifact,
+            artifact("lyrion-track-identities-v1", &identities),
+            artifact("bliss-analysis-snapshot-v1", &bliss),
+            artifact("lms-catalogue-snapshot-v1", &catalogue),
+            artifact("exact-credit-index-v1", &index_path),
+        ];
+        let resource = |kind: &str, path: &Path| ResourceDescriptor {
+            kind: kind.into(),
+            path: path.display().to_string(),
+            access: ResourceAccess::ReadOnly,
+        };
+        let resources = vec![
+            persist_resource(&persist),
+            resource("lms-catalogue-sqlite-v1", &catalogue),
+            resource("lyrion-track-identities-sqlite-v1", &identities),
+            resource("bliss-analysis-sqlite-v1", &bliss),
+        ];
+        let started = Instant::now();
+        let mut provider = LibrarySignalsState::default();
+        provider
+            .prepare_with_options(
+                &serde_json::json!({"aggregate_identity_mode":"exact_bliss_credit"}),
+                &artifacts,
+                &resources,
+            )
+            .unwrap();
+        let preparation = started.elapsed();
+        let candidates: Vec<Candidate> = candidate_urls
+            .iter()
+            .map(|url| candidate(url, url))
+            .collect();
+        let response = provider.score("benchmark", &candidates);
+        assert!(matches!(response, GuidanceResponse::Scores { .. }));
+        eprintln!("65k indexed provider prepare including artifact hashes: {preparation:?}; prepare + score: {:?}", started.elapsed());
+        provider.reset();
+        if let Ok(binary) = std::env::var("BLISS_BENCH_PROVIDER") {
+            use std::io::{BufRead, BufReader, Write};
+            use std::process::{Command, Stdio};
+            let process_started = Instant::now();
+            let mut child = Command::new(binary)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let mut stdout = BufReader::new(child.stdout.take().unwrap());
+            let mut exchange = |request: Value| -> Value {
+                writeln!(stdin, "{request}").unwrap();
+                stdin.flush().unwrap();
+                let mut response = String::new();
+                stdout.read_line(&mut response).unwrap();
+                serde_json::from_str(&response).unwrap()
+            };
+            assert_eq!(
+                exchange(serde_json::json!({"type":"describe","spi_version":2}))["type"],
+                "manifest"
+            );
+            let prepared = exchange(
+                serde_json::json!({"type":"prepare","spi_version":2,"job_id":"benchmark","options":{"aggregate_identity_mode":"exact_bliss_credit","as_of_unix_seconds":1000},"artifacts":artifacts,"resources":resources,"anchors":[]}),
+            );
+            assert_eq!(prepared["type"], "prepared", "{prepared}");
+            let scored = exchange(
+                serde_json::json!({"type":"score","spi_version":2,"request_id":"benchmark","context":{"scope":"global","left_anchor_id":null,"right_anchor_id":null,"context_track_ids":[]},"candidates":candidates}),
+            );
+            assert_eq!(scored["type"], "scores", "{scored}");
+            eprintln!(
+                "65k indexed provider process startup + describe + prepare + score: {:?}",
+                process_started.elapsed()
+            );
+            assert_eq!(
+                exchange(serde_json::json!({"type":"close","spi_version":2}))["type"],
+                "closed"
+            );
+            drop(stdin);
+            drop(stdout);
+            assert!(child.wait().unwrap().success());
+        }
+        for path in [&persist, &catalogue, &identities, &bliss, &index_path] {
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_file(&artifacts[0].path).unwrap();
+    }
+
+    #[test]
+    fn sqlite_snapshot_captures_committed_wal_and_never_overwrites() {
+        let source = fixture_path("sqlite");
+        let output = fixture_path("sqlite");
+        let db = Connection::open(&source).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE example (value TEXT); INSERT INTO example VALUES ('committed');").unwrap();
+        let report =
+            snapshot_sqlite_command(source.to_str().unwrap(), output.to_str().unwrap()).unwrap();
+        assert_eq!(report["sha256"], sha256(&output));
+        let snapshot = Connection::open(&output).unwrap();
+        assert_eq!(
+            snapshot
+                .query_row("SELECT value FROM example", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "committed"
+        );
+        assert!(
+            snapshot_sqlite_command(source.to_str().unwrap(), output.to_str().unwrap()).is_err()
+        );
+        drop(snapshot);
+        drop(db);
+        fs::remove_file(source).unwrap();
+        fs::remove_file(output).unwrap();
+    }
+
+    #[test]
+    fn exact_credit_prepare_uses_verified_index_and_rejects_mismatched_sources() {
+        let persist = library_signal_fixture_database(&[
+            ("one", 3, Some(100), None),
+            ("two", 4, Some(200), None),
+        ]);
+        let catalogue = fixture_path("sqlite");
+        let db = Connection::open(&catalogue).unwrap();
+        db.execute_batch("CREATE TABLE tracks(id INTEGER PRIMARY KEY,urlmd5 TEXT,album INTEGER,primary_artist INTEGER); INSERT INTO tracks VALUES(1,'one',10,1),(2,'two',10,2)").unwrap();
+        drop(db);
+        let identities = fixture_path("sqlite");
+        let db = Connection::open(&identities).unwrap();
+        db.execute_batch("CREATE TABLE track_identity(database_file TEXT PRIMARY KEY,lms_track_id INTEGER); INSERT INTO track_identity VALUES('a',1),('b',2)").unwrap();
+        drop(db);
+        let bliss = fixture_path("sqlite");
+        let db = Connection::open(&bliss).unwrap();
+        db.execute_batch("CREATE TABLE TracksV2(File TEXT PRIMARY KEY,Artist TEXT); INSERT INTO TracksV2 VALUES('a','Artist'),('b','artist')").unwrap();
+        drop(db);
+        let source = Connection::open_in_memory().unwrap();
+        source
+            .execute(
+                "ATTACH DATABASE ?1 AS identities",
+                [identities.to_str().unwrap()],
+            )
+            .unwrap();
+        source
+            .execute("ATTACH DATABASE ?1 AS bliss", [bliss.to_str().unwrap()])
+            .unwrap();
+        let index_path = fixture_path("sqlite");
+        let mut index = Connection::open(&index_path).unwrap();
+        let index_identity = bliss_guidance_library_signals::ExactCreditIndexIdentity {
+            identity_snapshot: sha256(&identities),
+            bliss_generation: sha256(&bliss),
+            catalogue_generation: sha256(&catalogue),
+        };
+        bliss_guidance_library_signals::build_bound_exact_credit_index(
+            &source,
+            &mut index,
+            &index_identity,
+        )
+        .unwrap();
+        drop(index);
+        let (_, candidate_artifact) = identity_artifact(&[("one", "one")]);
+        let index_artifact = ArtifactDescriptor {
+            kind: "exact-credit-index-v1".into(),
+            path: index_path.display().to_string(),
+            sha256: sha256(&index_path),
+        };
+        let snapshot_artifact = ArtifactDescriptor {
+            kind: "lyrion-track-identities-v1".into(),
+            path: identities.display().to_string(),
+            sha256: sha256(&identities),
+        };
+        let bliss_artifact = ArtifactDescriptor {
+            kind: "bliss-analysis-snapshot-v1".into(),
+            path: bliss.display().to_string(),
+            sha256: sha256(&bliss),
+        };
+        let catalogue_artifact = ArtifactDescriptor {
+            kind: "lms-catalogue-snapshot-v1".into(),
+            path: catalogue.display().to_string(),
+            sha256: sha256(&catalogue),
+        };
+        let resources = vec![
+            persist_resource(&persist),
+            ResourceDescriptor {
+                kind: "lms-catalogue-sqlite-v1".into(),
+                path: catalogue.display().to_string(),
+                access: ResourceAccess::ReadOnly,
+            },
+            ResourceDescriptor {
+                kind: "lyrion-track-identities-sqlite-v1".into(),
+                path: identities.display().to_string(),
+                access: ResourceAccess::ReadOnly,
+            },
+            ResourceDescriptor {
+                kind: "bliss-analysis-sqlite-v1".into(),
+                path: bliss.display().to_string(),
+                access: ResourceAccess::ReadOnly,
+            },
+        ];
+        let options = serde_json::json!({"aggregate_identity_mode":"exact_bliss_credit"});
+        let mut provider = LibrarySignalsState::default();
+        provider
+            .prepare_with_options(
+                &options,
+                &[
+                    candidate_artifact.clone(),
+                    snapshot_artifact.clone(),
+                    bliss_artifact.clone(),
+                    catalogue_artifact.clone(),
+                    index_artifact.clone(),
+                ],
+                &resources,
+            )
+            .unwrap();
+        assert_eq!(provider.aggregate_scope, Some("indexed_candidate_groups"));
+        let totals = provider.aggregate_totals.as_ref().unwrap();
+        let groups = totals.exact_candidate_groups(&["one".into()]);
+        assert_eq!(
+            totals
+                .artist(groups["one"].artists[0])
+                .unwrap()
+                .playcount_sum,
+            7
+        );
+        provider.reset();
+        let mut index_wal = index_path.as_os_str().to_os_string();
+        index_wal.push("-wal");
+        fs::write(&index_wal, b"unverified sidecar").unwrap();
+        assert!(
+            provider
+                .prepare_with_options(
+                    &options,
+                    &[
+                        candidate_artifact.clone(),
+                        snapshot_artifact.clone(),
+                        bliss_artifact.clone(),
+                        catalogue_artifact.clone(),
+                        index_artifact.clone()
+                    ],
+                    &resources
+                )
+                .is_err(),
+            "index sidecars must not escape the artifact hash"
+        );
+        fs::remove_file(&index_wal).unwrap();
+        let mut bad_index = index_artifact.clone();
+        bad_index.sha256 = "0".repeat(64);
+        assert!(provider
+            .prepare_with_options(
+                &options,
+                &[
+                    candidate_artifact.clone(),
+                    snapshot_artifact.clone(),
+                    bliss_artifact.clone(),
+                    catalogue_artifact.clone(),
+                    bad_index
+                ],
+                &resources
+            )
+            .is_err());
+        let mut bad_bliss = bliss_artifact.clone();
+        bad_bliss.sha256 = "0".repeat(64);
+        assert!(provider
+            .prepare_with_options(
+                &options,
+                &[
+                    candidate_artifact.clone(),
+                    snapshot_artifact.clone(),
+                    bad_bliss,
+                    catalogue_artifact.clone(),
+                    index_artifact.clone()
+                ],
+                &resources
+            )
+            .is_err());
+        provider.reset();
+        drop(source);
+        let writer = Connection::open(&bliss).unwrap();
+        writer
+            .execute("UPDATE TracksV2 SET Artist='different' WHERE File='b'", [])
+            .unwrap();
+        drop(writer);
+        let mut changed_bliss = bliss_artifact;
+        changed_bliss.sha256 = sha256(&bliss);
+        assert!(
+            provider
+                .prepare_with_options(
+                    &options,
+                    &[
+                        candidate_artifact,
+                        snapshot_artifact,
+                        changed_bliss,
+                        catalogue_artifact,
+                        index_artifact
+                    ],
+                    &resources
+                )
+                .is_err(),
+            "an authentic but outdated index must be rejected"
+        );
+    }
 
     #[test]
     fn aggregate_prepare_requires_a_trusted_catalogue_and_retains_snapshot_totals() {

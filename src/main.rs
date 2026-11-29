@@ -532,6 +532,7 @@ impl LibrarySignalsState {
     ) -> Result<(Option<String>, Diagnostics), String> {
         let started = Instant::now();
         self.reset();
+        let mut artifact_verification = Duration::ZERO;
         self.diagnostic_level = diagnostic_level(options).to_owned();
         let time_options = FrozenTimeOptions::parse(options)?;
         let omit_artist_aggregates = match options.get("omit_artist_aggregates") {
@@ -541,7 +542,9 @@ impl LibrarySignalsState {
             Some(_) => return Err("omit_artist_aggregates must be 0 or 1".to_owned()),
         };
         let artifact = required_artifact(artifacts, "eligible-candidate-identities-v1")?;
+        let verification_started = Instant::now();
         let bytes = verified_artifact_bytes(artifact)?;
+        artifact_verification += verification_started.elapsed();
         let identities: IdentityArtifact = serde_json::from_slice(&bytes)
             .map_err(|error| format!("cannot decode candidate-identity artifact: {error}"))?;
         if identities.schema_version != 1
@@ -617,7 +620,9 @@ impl LibrarySignalsState {
                         }
                         for artifact in [catalogue_artifact, index_artifact] {
                             reject_sqlite_sidecars(artifact)?;
+                            let verification_started = Instant::now();
                             verify_artifact_file(artifact)?;
+                            artifact_verification += verification_started.elapsed();
                         }
                         let index = Connection::open_with_flags(
                             &index_artifact.path,
@@ -635,7 +640,9 @@ impl LibrarySignalsState {
                     } else {
                         let identity_artifact =
                             required_artifact(artifacts, "lyrion-track-identities-v1")?;
+                        let verification_started = Instant::now();
                         verify_artifact_file(identity_artifact)?;
+                        artifact_verification += verification_started.elapsed();
                         for (kind, alias) in [
                             ("lyrion-track-identities-sqlite-v1", "identities"),
                             ("bliss-analysis-sqlite-v1", "bliss"),
@@ -694,9 +701,11 @@ impl LibrarySignalsState {
                                         .to_owned(),
                                 );
                             }
-                            verify_artifact_file(bliss_artifact)?;
-                            verify_artifact_file(catalogue_artifact)?;
-                            verify_artifact_file(index_artifact)?;
+                            for artifact in [bliss_artifact, catalogue_artifact, index_artifact] {
+                                let verification_started = Instant::now();
+                                verify_artifact_file(artifact)?;
+                                artifact_verification += verification_started.elapsed();
+                            }
                             let index = Connection::open_with_flags(
                                 &index_artifact.path,
                                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -723,6 +732,7 @@ impl LibrarySignalsState {
         if time_options.listening_history_source == ListeningHistorySource::AlternativePlayCount {
             validate_alternative_play_count(&connection)?;
         }
+        let aggregate_started = Instant::now();
         let aggregate = match aggregate_identity {
             None => None,
             Some(identity) => {
@@ -766,6 +776,7 @@ impl LibrarySignalsState {
                 ))
             }
         };
+        let history_aggregation = aggregate_started.elapsed();
 
         let mut playcount = SignalDistribution::default();
         let mut known_last_played = 0_u64;
@@ -775,6 +786,7 @@ impl LibrarySignalsState {
         let mut max_prepare_lookup_batch = 0_usize;
         let mut prepared_signals = HashMap::new();
         let cache_prepared = identities.candidates.len() <= PREPARED_SIGNAL_CACHE_LIMIT;
+        let candidate_lookup_started = Instant::now();
         for identities_batch in identities.candidates.chunks(SQLITE_BATCH_LIMIT) {
             let urlmd5s: Vec<String> = identities_batch
                 .iter()
@@ -819,6 +831,7 @@ impl LibrarySignalsState {
                 }
             }
         }
+        let candidate_lookup = candidate_lookup_started.elapsed();
 
         let eligible_count = identities.candidates.len() as u64;
         let snapshot_id = format!(
@@ -941,6 +954,11 @@ impl LibrarySignalsState {
                     "library_age_horizon_days": time_options.library_age_horizon_days,
                     "prepare_query_batches": prepare_query_batches,
                     "max_prepare_lookup_batch": max_prepare_lookup_batch,
+                    "prepare_stage_ms": {
+                        "artifact_verification": artifact_verification.as_millis(),
+                        "history_aggregation": history_aggregation.as_millis(),
+                        "candidate_lookup": candidate_lookup.as_millis(),
+                    },
                     "elapsed_ms": started.elapsed().as_millis(),
                     "log_events_v1": log_events,
                 })),
@@ -2038,10 +2056,10 @@ mod tests {
             7
         );
         provider.reset();
-        let compact_options = serde_json::json!({"aggregate_identity_mode":"exact_bliss_credit", "exact_credit_index_source_hashes_v1": {
+        let compact_options = serde_json::json!({"diagnostic_level":"debug", "aggregate_identity_mode":"exact_bliss_credit", "exact_credit_index_source_hashes_v1": {
             "identities": snapshot_artifact.sha256, "bliss": bliss_artifact.sha256
         }});
-        provider
+        let (_, compact_diagnostics) = provider
             .prepare_with_options(
                 &compact_options,
                 &[
@@ -2052,6 +2070,17 @@ mod tests {
                 &[resources[0].clone(), resources[1].clone()],
             )
             .expect("indexed scoring must not require unused source databases");
+        let stages = &compact_diagnostics.details.unwrap()["prepare_stage_ms"];
+        for name in [
+            "artifact_verification",
+            "history_aggregation",
+            "candidate_lookup",
+        ] {
+            assert!(
+                stages[name].as_u64().is_some(),
+                "missing duration for {name}"
+            );
+        }
         assert_eq!(provider.aggregate_scope, Some("indexed_candidate_groups"));
         let mut invalid_options = compact_options.clone();
         invalid_options["exact_credit_index_source_hashes_v1"]["bliss"] =

@@ -24,6 +24,8 @@ const PROVIDER_ID: &str = "library-signals-guidance";
 const PROVIDER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const PROGRAM: &str = env!("CARGO_PKG_NAME");
 const SQLITE_BATCH_LIMIT: usize = 900;
+// DSTM pools are small; do not retain a full playlist library in memory.
+const PREPARED_SIGNAL_CACHE_LIMIT: usize = 256;
 const SECONDS_PER_DAY: i64 = 86_400;
 const MIN_HORIZON_DAYS: u64 = 30;
 const MAX_LAST_PLAYED_HORIZON_DAYS: u64 = 1_825;
@@ -771,6 +773,8 @@ impl LibrarySignalsState {
         let mut known_library_age = 0_u64;
         let mut prepare_query_batches = 0_u64;
         let mut max_prepare_lookup_batch = 0_usize;
+        let mut prepared_signals = HashMap::new();
+        let cache_prepared = identities.candidates.len() <= PREPARED_SIGNAL_CACHE_LIMIT;
         for identities_batch in identities.candidates.chunks(SQLITE_BATCH_LIMIT) {
             let urlmd5s: Vec<String> = identities_batch
                 .iter()
@@ -781,6 +785,11 @@ impl LibrarySignalsState {
             prepare_query_batches += batch_count(urlmd5s.len());
             let lookup =
                 query_local_signals(&connection, &urlmd5s, time_options.listening_history_source)?;
+            if cache_prepared {
+                for url in &urlmd5s {
+                    prepared_signals.insert(url.clone(), lookup.get(url).cloned());
+                }
+            }
             for identity in identities_batch {
                 let Some(urlmd5) = identity
                     .lms_urlmd5
@@ -819,6 +828,7 @@ impl LibrarySignalsState {
             time_options.listening_history_source.as_str(),
         );
         self.connection = Some(connection);
+        self.cached_signals = prepared_signals;
         if let Some((totals, _)) = aggregate.as_ref() {
             for total in totals.albums().filter(|total| total.known_playcounts > 0) {
                 self.album_playcounts.record(total.playcount_sum);
@@ -2851,6 +2861,53 @@ mod tests {
             .prepare(&[descriptor], &[persist_resource(&database)])
             .unwrap_err();
         assert!(error.contains("tracks_persistent"));
+        let _ = fs::remove_file(artifact);
+        let _ = fs::remove_file(database);
+    }
+
+    #[test]
+    fn small_prepared_pool_reuses_known_and_missing_lookups_when_scoring() {
+        let database = fixture_database(&[("known", 5), ("outside", 8)]);
+        let (artifact, descriptor) =
+            identity_artifact(&[("known", "known"), ("missing", "missing")]);
+        let mut provider = LibrarySignalsState::default();
+        provider
+            .prepare(&[descriptor], &[persist_resource(&database)])
+            .unwrap();
+        let GuidanceResponse::Scores {
+            signals,
+            diagnostics,
+            ..
+        } = provider.score(
+            "pool",
+            &[candidate("known", "known"), candidate("missing", "missing")],
+        )
+        else {
+            panic!("expected scores")
+        };
+        assert!(signals.iter().any(|signal| signal.candidate_id == "known"));
+        assert!(!signals
+            .iter()
+            .any(|signal| signal.candidate_id == "missing"));
+        assert_eq!(
+            diagnostics.details.unwrap()["query_batches"].as_u64(),
+            Some(0)
+        );
+        let GuidanceResponse::Scores {
+            signals,
+            diagnostics,
+            ..
+        } = provider.score("outside", &[candidate("outside", "outside")])
+        else {
+            panic!("expected scores")
+        };
+        assert!(signals
+            .iter()
+            .any(|signal| signal.candidate_id == "outside"));
+        assert_eq!(
+            diagnostics.details.unwrap()["query_batches"].as_u64(),
+            Some(1)
+        );
         let _ = fs::remove_file(artifact);
         let _ = fs::remove_file(database);
     }

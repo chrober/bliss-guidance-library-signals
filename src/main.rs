@@ -8,8 +8,8 @@ use bliss_guidance_library_signals::{
 use bliss_playlist_guidance_spi::policy::{saturating_time_signal, HostPolicyKind};
 use bliss_playlist_guidance_spi::{
     encode, ArtifactDescriptor, Candidate, Capability, ChannelDescriptor, Diagnostics,
-    GuidanceRequest, GuidanceResponse, GuidanceScope, GuidanceSignal, Manifest, ResourceAccess,
-    ResourceDescriptor, PROTOCOL_NAME, SPI_VERSION,
+    GuidanceResponse, GuidanceScope, GuidanceSignal, Manifest, ResourceAccess, ResourceDescriptor,
+    V3GuidanceRequest, V3ResourceConsistency, PROTOCOL_NAME, SPI_VERSION, V3_SPI_VERSION,
 };
 use rusqlite::{params_from_iter, Connection, OpenFlags};
 use serde::Deserialize;
@@ -65,7 +65,7 @@ fn provider_log_event(
 
 fn version_metadata_json() -> String {
     format!(
-        "{{\"schema_version\":1,\"program\":\"{PROGRAM}\",\"version\":\"{PROVIDER_VERSION}\",\"provider_id\":\"{PROVIDER_ID}\",\"spi_version\":{SPI_VERSION}}}"
+        "{{\"schema_version\":1,\"program\":\"{PROGRAM}\",\"version\":\"{PROVIDER_VERSION}\",\"provider_id\":\"{PROVIDER_ID}\",\"spi_version\":{V3_SPI_VERSION}}}"
     )
 }
 
@@ -1599,66 +1599,149 @@ fn batch_count(item_count: usize) -> u64 {
     item_count.div_ceil(SQLITE_BATCH_LIMIT) as u64
 }
 
-fn handle(provider: &mut LibrarySignalsState, request: GuidanceRequest) -> GuidanceResponse {
-    match request {
-        GuidanceRequest::Describe { spi_version } => {
-            if spi_version == SPI_VERSION {
-                GuidanceResponse::Manifest(LibrarySignalsState::manifest())
-            } else {
-                unsupported_version()
-            }
+fn manifest_v3() -> Value {
+    let mut manifest =
+        serde_json::to_value(LibrarySignalsState::manifest()).expect("manifest serializes");
+    manifest["type"] = serde_json::json!("manifest");
+    manifest["spi_version"] = serde_json::json!(V3_SPI_VERSION);
+    manifest["protocol"] = serde_json::json!(bliss_playlist_guidance_spi::V3_PROTOCOL_NAME);
+    manifest["signal_families"] = serde_json::json!([
+        {"family_id":"listening_playcount", "scope":"global", "combination_rule":"bounded_signal_families_v1", "channels":["playcount", "album_playcount", "artist_playcount"]},
+        {"family_id":"listening_last_played", "scope":"global", "combination_rule":"bounded_signal_families_v1", "channels":["last_played", "album_last_played", "artist_last_played"]}
+    ]);
+    manifest
+}
+
+#[derive(Default)]
+struct V3Session {
+    provider: LibrarySignalsState,
+    describe: Option<V3GuidanceRequest>,
+    prepare: Option<V3GuidanceRequest>,
+}
+
+fn v3_error(code: &str, message: impl Into<String>) -> Value {
+    serde_json::json!({"type":"error", "provider_id":PROVIDER_ID, "code":code, "message":message.into(), "retryable":false})
+}
+
+fn handle_v3(session: &mut V3Session, request: V3GuidanceRequest) -> Value {
+    match &request {
+        V3GuidanceRequest::Describe { .. } if session.describe.is_none() => {
+            session.describe = Some(request);
+            manifest_v3()
         }
-        GuidanceRequest::Prepare {
-            spi_version,
+        V3GuidanceRequest::Prepare {
             options,
             artifacts,
             resources,
+            selected_channels,
             ..
-        } => {
-            if spi_version != SPI_VERSION {
-                return unsupported_version();
+        } if session.describe.is_some() => {
+            let manifest = bliss_playlist_guidance_spi::decode_v3_manifest(
+                &manifest_v3().to_string(),
+                PROVIDER_ID,
+            )
+            .expect("valid built-in manifest");
+            let report = match bliss_playlist_guidance_spi::negotiate_v3_report(
+                PROVIDER_ID,
+                session.describe.as_ref().unwrap(),
+                &manifest,
+                &request,
+                GuidanceScope::Global,
+            ) {
+                Ok(report) => report,
+                Err(error) => return v3_error("NEGOTIATION_FAILED", error),
+            };
+            if selected_channels.iter().any(|selection| {
+                report.channels[&selection.channel].status
+                    != bliss_playlist_guidance_spi::negotiation::ChannelStatus::Active
+            }) {
+                return v3_error(
+                    "UNSUPPORTED_CHANNEL",
+                    "one or more selected channels are not supported",
+                );
             }
-            match provider.prepare_with_options(&options, &artifacts, &resources) {
-                Ok((snapshot_id, diagnostics)) => GuidanceResponse::Prepared {
-                    provider_id: PROVIDER_ID.to_owned(),
-                    snapshot_id,
-                    diagnostics,
-                },
-                Err(message) => GuidanceResponse::Error {
-                    provider_id: Some(PROVIDER_ID.to_owned()),
-                    code: "PREPARE_FAILED".to_owned(),
-                    message,
-                    retryable: true,
-                },
+            if resources.iter().any(|resource| {
+                matches!(
+                    resource.consistency,
+                    V3ResourceConsistency::GenerationGuard { .. }
+                )
+            }) {
+                return v3_error(
+                    "UNSUPPORTED_RESOURCE_CONSISTENCY",
+                    "external generation guards are not implemented",
+                );
+            }
+            let resources: Vec<_> = resources
+                .iter()
+                .map(|resource| ResourceDescriptor {
+                    kind: resource.kind.clone(),
+                    path: resource.path.clone(),
+                    access: resource.access.clone(),
+                })
+                .collect();
+            session.prepare = None;
+            match session
+                .provider
+                .prepare_with_options(options, artifacts, &resources)
+            {
+                Ok((snapshot_id, diagnostics)) => {
+                    session.prepare = Some(request);
+                    serde_json::to_value(GuidanceResponse::Prepared {
+                        provider_id: PROVIDER_ID.to_owned(),
+                        snapshot_id,
+                        diagnostics,
+                    })
+                    .unwrap()
+                }
+                Err(message) => v3_error("PREPARE_FAILED", message),
             }
         }
-        GuidanceRequest::Score {
-            spi_version,
+        V3GuidanceRequest::Score {
             request_id,
             candidates,
+            context,
             ..
-        } => {
-            if spi_version == SPI_VERSION {
-                provider.score(&request_id, &candidates)
-            } else {
-                unsupported_version()
+        } if session.prepare.is_some() => {
+            if context.scope != GuidanceScope::Global {
+                return v3_error(
+                    "UNSUPPORTED_SCOPE",
+                    "Library Signals supports global guidance only",
+                );
             }
+            let prepare = session.prepare.as_ref().unwrap();
+            if let Err(message) =
+                bliss_playlist_guidance_spi::validate_v3_score_context(prepare, &request)
+            {
+                return v3_error("INVALID_CONTEXT", message);
+            }
+            let V3GuidanceRequest::Prepare {
+                selected_channels, ..
+            } = prepare
+            else {
+                unreachable!()
+            };
+            let active: BTreeSet<_> = selected_channels
+                .iter()
+                .map(|selection| selection.channel.as_str())
+                .collect();
+            let candidates: Vec<_> = candidates
+                .iter()
+                .map(|candidate| candidate.candidate.clone())
+                .collect();
+            let mut response = session.provider.score(request_id, &candidates);
+            if let GuidanceResponse::Scores { signals, .. } = &mut response {
+                signals.retain(|signal| active.contains(signal.channel.as_str()));
+            }
+            serde_json::to_value(response).unwrap()
         }
-        GuidanceRequest::Close { .. } => {
-            provider.reset();
-            GuidanceResponse::Closed {
+        V3GuidanceRequest::Close { .. } if session.describe.is_some() => {
+            session.provider.reset();
+            serde_json::to_value(GuidanceResponse::Closed {
                 provider_id: PROVIDER_ID.to_owned(),
-            }
+            })
+            .unwrap()
         }
-    }
-}
-
-fn unsupported_version() -> GuidanceResponse {
-    GuidanceResponse::Error {
-        provider_id: Some(PROVIDER_ID.to_owned()),
-        code: "UNSUPPORTED_SPI_VERSION".to_owned(),
-        message: format!("provider supports SPI version {SPI_VERSION}"),
-        retryable: false,
+        _ => v3_error("INVALID_PHASE", "request is out of sequence"),
     }
 }
 
@@ -1721,7 +1804,7 @@ fn main() {
     }
     let stdin = io::stdin();
     let mut stdout = io::BufWriter::new(io::stdout().lock());
-    let mut provider = LibrarySignalsState::default();
+    let mut session = V3Session::default();
     for line in stdin.lock().lines() {
         let line = match line {
             Ok(line) if !line.trim().is_empty() => line,
@@ -1741,19 +1824,14 @@ fn main() {
                 break;
             }
         };
-        let response = match bliss_playlist_guidance_spi::decode_request(&line) {
-            Ok(request) => handle(&mut provider, request),
-            Err(error) => GuidanceResponse::Error {
-                provider_id: Some(PROVIDER_ID.to_owned()),
-                code: "INVALID_REQUEST".to_owned(),
-                message: error.to_string(),
-                retryable: false,
-            },
+        let response = match bliss_playlist_guidance_spi::decode_v3_request(&line) {
+            Ok(request) => handle_v3(&mut session, request),
+            Err(error) => v3_error("INVALID_REQUEST", error.to_string()),
         };
         if writeln!(stdout, "{}", encode(&response).unwrap()).is_err() || stdout.flush().is_err() {
             break;
         }
-        if matches!(response, GuidanceResponse::Closed { .. }) {
+        if response["type"] == "closed" {
             break;
         }
     }

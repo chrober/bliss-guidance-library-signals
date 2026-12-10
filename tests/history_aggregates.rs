@@ -606,15 +606,19 @@ fn exact_credit_uses_bliss_credit_and_not_lyrion_primary_artist() {
         output.read_line(&mut line).unwrap();
         serde_json::from_str(&line).unwrap()
     };
+    let manifest = exchange(
+        serde_json::json!({"type":"describe","spi_version":3,"protocol":"bliss-guidance-jsonl-v3","supported_scopes":["global"],"supported_host_policies":["bounded_influence"],"preparation_capabilities":[],"aggregation_capabilities":["bounded_signal_families_v1"]}),
+    );
+    assert_eq!(manifest["type"], "manifest");
     let invalid = exchange(
-        serde_json::json!({"type":"prepare","spi_version":2,"job_id":"invalid",
+        serde_json::json!({"type":"prepare","spi_version":3,"job_id":"invalid",
         "options":{"aggregate_identity_mode":"exact_bliss_credit","as_of_unix_seconds":1000},
         "artifacts":[{"kind":"eligible-candidate-identities-v1","path":artifact,"sha256":format!("{:x}",Sha256::digest(&bytes))},
             {"kind":"lyrion-track-identities-v1","path":identities,"sha256":"0".repeat(64)}],
-        "resources":[{"kind":"lms-persist-sqlite-v1","path":history,"access":"read_only"},
-            {"kind":"lms-catalogue-sqlite-v1","path":catalogue,"access":"read_only"},
-            {"kind":"lyrion-track-identities-sqlite-v1","path":identities,"access":"read_only"},
-            {"kind":"bliss-analysis-sqlite-v1","path":bliss,"access":"read_only"}],"anchors":[]}),
+        "resources":[{"kind":"lms-persist-sqlite-v1","path":history,"access":"read_only","consistency":{"kind":"live"}},
+            {"kind":"lms-catalogue-sqlite-v1","path":catalogue,"access":"read_only","consistency":{"kind":"live"}},
+            {"kind":"lyrion-track-identities-sqlite-v1","path":identities,"access":"read_only","consistency":{"kind":"live"}},
+            {"kind":"bliss-analysis-sqlite-v1","path":bliss,"access":"read_only","consistency":{"kind":"live"}}],"anchors":[],"selected_channels":[{"channel":"playcount","policy":"bounded_influence","weight":0.5},{"channel":"album_playcount","policy":"bounded_influence","weight":0.5},{"channel":"artist_playcount","policy":"bounded_influence","weight":0.5},{"channel":"last_played","policy":"bounded_influence","weight":0.5},{"channel":"album_last_played","policy":"bounded_influence","weight":0.5},{"channel":"artist_last_played","policy":"bounded_influence","weight":0.5},{"channel":"library_age","policy":"bounded_influence","weight":0.5}]}),
     );
     assert_eq!(
         invalid["type"], "error",
@@ -622,18 +626,18 @@ fn exact_credit_uses_bliss_credit_and_not_lyrion_primary_artist() {
     );
     let identity_sha = format!("{:x}", Sha256::digest(std::fs::read(&identities).unwrap()));
     let prepared = exchange(
-        serde_json::json!({"type":"prepare","spi_version":2,"job_id":"fixture",
+        serde_json::json!({"type":"prepare","spi_version":3,"job_id":"fixture",
         "options":{"aggregate_identity_mode":"exact_bliss_credit","as_of_unix_seconds":1000},
         "artifacts":[{"kind":"eligible-candidate-identities-v1","path":artifact,"sha256":format!("{:x}",Sha256::digest(&bytes))},
             {"kind":"lyrion-track-identities-v1","path":identities,"sha256":identity_sha}],
-        "resources":[{"kind":"lms-persist-sqlite-v1","path":history,"access":"read_only"},
-            {"kind":"lms-catalogue-sqlite-v1","path":catalogue,"access":"read_only"},
-            {"kind":"lyrion-track-identities-sqlite-v1","path":identities,"access":"read_only"},
-            {"kind":"bliss-analysis-sqlite-v1","path":bliss,"access":"read_only"}],"anchors":[]}),
+        "resources":[{"kind":"lms-persist-sqlite-v1","path":history,"access":"read_only","consistency":{"kind":"live"}},
+            {"kind":"lms-catalogue-sqlite-v1","path":catalogue,"access":"read_only","consistency":{"kind":"live"}},
+            {"kind":"lyrion-track-identities-sqlite-v1","path":identities,"access":"read_only","consistency":{"kind":"live"}},
+            {"kind":"bliss-analysis-sqlite-v1","path":bliss,"access":"read_only","consistency":{"kind":"live"}}],"anchors":[],"selected_channels":[{"channel":"playcount","policy":"bounded_influence","weight":0.5},{"channel":"album_playcount","policy":"bounded_influence","weight":0.5},{"channel":"artist_playcount","policy":"bounded_influence","weight":0.5},{"channel":"last_played","policy":"bounded_influence","weight":0.5},{"channel":"album_last_played","policy":"bounded_influence","weight":0.5},{"channel":"artist_last_played","policy":"bounded_influence","weight":0.5},{"channel":"library_age","policy":"bounded_influence","weight":0.5}]}),
     );
     assert_eq!(prepared["type"], "prepared", "{prepared}");
     let scored = exchange(
-        serde_json::json!({"type":"score","spi_version":2,"request_id":"one",
+        serde_json::json!({"type":"score","spi_version":3,"request_id":"one",
         "context":{"scope":"global","left_anchor_id":null,"right_anchor_id":null,"context_track_ids":[]},
         "candidates":[{"candidate_id":"one","lms_urlmd5":"a"}]}),
     );
@@ -680,21 +684,21 @@ fn exact_credit_uses_bliss_credit_and_not_lyrion_primary_artist() {
     drop(index);
     let index_sha = format!("{:x}", Sha256::digest(std::fs::read(&index_path).unwrap()));
     let indexed_prepared = exchange(
-        serde_json::json!({"type":"prepare","spi_version":2,"job_id":"indexed",
+        serde_json::json!({"type":"prepare","spi_version":3,"job_id":"indexed",
         "options":{"aggregate_identity_mode":"exact_bliss_credit","as_of_unix_seconds":1000},
         "artifacts":[{"kind":"eligible-candidate-identities-v1","path":artifact,"sha256":format!("{:x}",Sha256::digest(&bytes))},
             {"kind":"lyrion-track-identities-v1","path":identities,"sha256":identity_sha},
             {"kind":"bliss-analysis-snapshot-v1","path":bliss,"sha256":bliss_sha},
             {"kind":"lms-catalogue-snapshot-v1","path":catalogue,"sha256":format!("{:x}", Sha256::digest(std::fs::read(&catalogue).unwrap()))},
             {"kind":"exact-credit-index-v1","path":index_path,"sha256":index_sha}],
-        "resources":[{"kind":"lms-persist-sqlite-v1","path":history,"access":"read_only"},
-            {"kind":"lms-catalogue-sqlite-v1","path":catalogue,"access":"read_only"},
-            {"kind":"lyrion-track-identities-sqlite-v1","path":identities,"access":"read_only"},
-            {"kind":"bliss-analysis-sqlite-v1","path":bliss,"access":"read_only"}],"anchors":[]}),
+        "resources":[{"kind":"lms-persist-sqlite-v1","path":history,"access":"read_only","consistency":{"kind":"live"}},
+            {"kind":"lms-catalogue-sqlite-v1","path":catalogue,"access":"read_only","consistency":{"kind":"live"}},
+            {"kind":"lyrion-track-identities-sqlite-v1","path":identities,"access":"read_only","consistency":{"kind":"live"}},
+            {"kind":"bliss-analysis-sqlite-v1","path":bliss,"access":"read_only","consistency":{"kind":"live"}}],"anchors":[],"selected_channels":[{"channel":"playcount","policy":"bounded_influence","weight":0.5},{"channel":"album_playcount","policy":"bounded_influence","weight":0.5},{"channel":"artist_playcount","policy":"bounded_influence","weight":0.5},{"channel":"last_played","policy":"bounded_influence","weight":0.5},{"channel":"album_last_played","policy":"bounded_influence","weight":0.5},{"channel":"artist_last_played","policy":"bounded_influence","weight":0.5},{"channel":"library_age","policy":"bounded_influence","weight":0.5}]}),
     );
     assert_eq!(indexed_prepared["type"], "prepared", "{indexed_prepared}");
     let indexed_scored = exchange(
-        serde_json::json!({"type":"score","spi_version":2,"request_id":"indexed",
+        serde_json::json!({"type":"score","spi_version":3,"request_id":"indexed",
         "context":{"scope":"global","left_anchor_id":null,"right_anchor_id":null,"context_track_ids":[]},
         "candidates":[{"candidate_id":"one","lms_urlmd5":"a"}]}),
     );
@@ -703,7 +707,7 @@ fn exact_credit_uses_bliss_credit_and_not_lyrion_primary_artist() {
         "indexed and original protocol scores match"
     );
     drop(source);
-    let closed = exchange(serde_json::json!({"type":"close","spi_version":2}));
+    let closed = exchange(serde_json::json!({"type":"close","spi_version":3}));
     assert_eq!(closed["type"], "closed");
     drop(input);
     drop(output);
@@ -751,14 +755,16 @@ fn native_jsonl_session_returns_candidate_scoped_aggregate_observations() {
         output.read_line(&mut line).unwrap();
         serde_json::from_str(&line).unwrap()
     };
-    let manifest = exchange(serde_json::json!({"type":"describe","spi_version":2}));
+    let manifest = exchange(
+        serde_json::json!({"type":"describe","spi_version":3,"protocol":"bliss-guidance-jsonl-v3","supported_scopes":["global"],"supported_host_policies":["bounded_influence"],"preparation_capabilities":[],"aggregation_capabilities":["bounded_signal_families_v1"]}),
+    );
     assert_eq!(manifest["type"], "manifest");
     let prepared = exchange(
-        serde_json::json!({"type":"prepare","spi_version":2,"job_id":"fixture","options":{"aggregate_identity_mode":"shared_artist","as_of_unix_seconds":1000},"artifacts":[{"kind":"eligible-candidate-identities-v1","path":artifact,"sha256":format!("{:x}",Sha256::digest(&bytes))}],"resources":[{"kind":"lms-persist-sqlite-v1","path":history,"access":"read_only"},{"kind":"lms-catalogue-sqlite-v1","path":catalogue,"access":"read_only"}],"anchors":[]}),
+        serde_json::json!({"type":"prepare","spi_version":3,"job_id":"fixture","options":{"aggregate_identity_mode":"shared_artist","as_of_unix_seconds":1000},"artifacts":[{"kind":"eligible-candidate-identities-v1","path":artifact,"sha256":format!("{:x}",Sha256::digest(&bytes))}],"resources":[{"kind":"lms-persist-sqlite-v1","path":history,"access":"read_only","consistency":{"kind":"live"}},{"kind":"lms-catalogue-sqlite-v1","path":catalogue,"access":"read_only","consistency":{"kind":"live"}}],"anchors":[],"selected_channels":[{"channel":"playcount","policy":"bounded_influence","weight":0.5},{"channel":"album_playcount","policy":"bounded_influence","weight":0.5},{"channel":"artist_playcount","policy":"bounded_influence","weight":0.5},{"channel":"last_played","policy":"bounded_influence","weight":0.5},{"channel":"album_last_played","policy":"bounded_influence","weight":0.5},{"channel":"artist_last_played","policy":"bounded_influence","weight":0.5},{"channel":"library_age","policy":"bounded_influence","weight":0.5}]}),
     );
     assert_eq!(prepared["type"], "prepared", "{prepared}");
     let scored = exchange(
-        serde_json::json!({"type":"score","spi_version":2,"request_id":"one","context":{"scope":"global","left_anchor_id":null,"right_anchor_id":null,"context_track_ids":[]},"candidates":[{"candidate_id":"a-id","lms_urlmd5":"a"}]}),
+        serde_json::json!({"type":"score","spi_version":3,"request_id":"one","context":{"scope":"global","left_anchor_id":null,"right_anchor_id":null,"context_track_ids":[]},"candidates":[{"candidate_id":"a-id","lms_urlmd5":"a"}]}),
     );
     assert_eq!(scored["type"], "scores", "{scored}");
     let signals = scored["signals"].as_array().unwrap();
@@ -774,7 +780,7 @@ fn native_jsonl_session_returns_candidate_scoped_aggregate_observations() {
     assert!(signals
         .iter()
         .all(|signal| signal["candidate_id"] == "a-id"));
-    let closed = exchange(serde_json::json!({"type":"close","spi_version":2}));
+    let closed = exchange(serde_json::json!({"type":"close","spi_version":3}));
     assert_eq!(closed["type"], "closed");
     drop(input);
     drop(output);

@@ -35,7 +35,7 @@ dependencies = [
 [[package]]
 name = "bliss-playlist-guidance-spi"
 version = "0.1.0"
-source = "git+https://github.com/chrober/bliss-playlist-guidance-spi.git?rev=56260e5#56260e5afd7b99f4e14a75de0df94f373fd73f8e"
+source = "git+https://github.com/chrober/bliss-playlist-guidance-spi.git?rev=d58ec81#d58ec812bd51548175eba39af32007503a19d26c"
 dependencies = [
  "serde",
  "serde_json",

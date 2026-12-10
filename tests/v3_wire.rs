@@ -90,7 +90,6 @@ fn provider_scores_only_negotiated_channels_against_real_sqlite_data() {
         exchange(json!({"type":"close", "spi_version":3}))["type"],
         "closed"
     );
-    drop(exchange);
     drop(stdin);
     drop(stdout);
     assert!(child.wait().unwrap().success());

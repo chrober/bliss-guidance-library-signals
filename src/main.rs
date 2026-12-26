@@ -1161,24 +1161,22 @@ impl LibrarySignalsState {
                     ));
                 }
             }
-            for signal in &mut signals {
-                let family = match signal.channel.as_str() {
-                    "playcount" | "album_playcount" | "artist_playcount" => {
-                        Some("listening_playcount")
-                    }
-                    "last_played" | "album_last_played" | "artist_last_played" => {
-                        Some("listening_last_played")
-                    }
-                    _ => None,
-                };
-                if let (Some(family), Some(Value::Object(observation))) =
-                    (family, signal.observation.as_mut())
-                {
-                    observation.insert(
-                        "guidance_family_v1".to_owned(),
-                        Value::String(family.to_owned()),
-                    );
+        }
+        for signal in &mut signals {
+            let family = match signal.channel.as_str() {
+                "playcount" | "album_playcount" | "artist_playcount" => Some("listening_playcount"),
+                "last_played" | "album_last_played" | "artist_last_played" => {
+                    Some("listening_last_played")
                 }
+                _ => None,
+            };
+            if let (Some(family), Some(Value::Object(observation))) =
+                (family, signal.observation.as_mut())
+            {
+                observation.insert(
+                    "guidance_family_v1".to_owned(),
+                    Value::String(family.to_owned()),
+                );
             }
         }
         self.score_batches += 1;

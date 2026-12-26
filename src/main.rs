@@ -2789,6 +2789,20 @@ mod tests {
             Some("Lyrion library-age signal (30-day horizon)"),
             "human-facing provenance omits the internal frozen reference timestamp",
         );
+        for (channel, family) in [
+            ("playcount", "listening_playcount"),
+            ("last_played", "listening_last_played"),
+        ] {
+            let observation = signals
+                .iter()
+                .find(|signal| signal.candidate_id == "recent-new" && signal.channel == channel)
+                .and_then(|signal| signal.observation.as_ref())
+                .unwrap();
+            assert_eq!(
+                observation["guidance_family_v1"], family,
+                "track-only signals declare the same family as aggregated signals"
+            );
+        }
         let values = signals
             .into_iter()
             .map(|signal| ((signal.candidate_id, signal.channel), signal.score))
